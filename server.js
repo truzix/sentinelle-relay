@@ -1,181 +1,198 @@
 const http = require('http');
 const WebSocket = require('ws');
+const crypto = require('crypto');
 const url = require('url');
 
 const PORT = process.env.PORT || 8080;
+const DEVICE_SECRET = process.env.DEVICE_SECRET || 'REMPLACE_PAR_TON_SECRET_ACTUEL';
 const ADMIN_KEY = process.env.ADMIN_KEY || 'SentinelleAdmin2026';
 
-const devices = new Map();
-const pending = new Map();
-const phoneClients = new Map();
-const rateLimit = new Map();
-const securityEvents = [];
+// Stockage en mémoire des caméras connectées et requêtes en attente
+const cameras = new Map();
+const pendingRequests = new Map();
+const rateLimitMap = new Map();
 
-function recordEvent(type, ip, deviceId, detail) {
-  securityEvents.unshift({
-    time: new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
-    type,
-    ip,
-    deviceId: deviceId || '-',
-    detail
-  });
-  if (securityEvents.length > 100) securityEvents.pop();
+// Nettoyage régulier du Rate Limiter (toutes les 60 secondes)
+setInterval(() => rateLimitMap.clear(), 60000);
+
+// Vérification anti-DDoS (max 60 req/min par IP)
+function checkRateLimit(ip) {
+  const count = (rateLimitMap.get(ip) || 0) + 1;
+  rateLimitMap.set(ip, count);
+  return count <= 60;
 }
 
-function isRateLimited(ip) {
-  const now = Date.now();
-  const entry = rateLimit.get(ip) || { count: 0, start: now, blockedUntil: 0 };
-  if (entry.blockedUntil > now) return true;
-  if (now - entry.start > 1000) {
-    entry.count = 1;
-    entry.start = now;
-  } else {
-    entry.count++;
-    if (entry.count > 25) {
-      entry.blockedUntil = now + 60000;
-      rateLimit.set(ip, entry);
-      recordEvent('ATTAQUE_BLOQUEE', ip, '-', 'Spam / Flood (>25 req/s) - IP bannie 60s');
-      return true;
-    }
-  }
-  rateLimit.set(ip, entry);
-  return false;
+// Comparaison cryptographique en temps constant
+function safeCompare(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Vérification de la signature HMAC-SHA256 (fenêtre 30s)
+function verifyHmac(deviceId, action, tsHeader, sigHeader) {
+  if (!deviceId || !tsHeader || !sigHeader) return false;
+  const nowWindow = Math.floor(Date.now() / 30000);
+  const reqWindow = parseInt(tsHeader, 10);
+
+  // Tolérance +/- 1 fenêtre (30s) pour le décalage d'horloge
+  if (isNaN(reqWindow) || Math.abs(nowWindow - reqWindow) > 1) return false;
+
+  const payload = `${deviceId}:${action}:${reqWindow}`;
+  const expectedSig = crypto
+    .createHmac('sha256', DEVICE_SECRET)
+    .update(payload)
+    .digest('hex');
+
+  return safeCompare(expectedSig, sigHeader);
+}
+
+// Blocage strict du Path Traversal
+function isPathSafe(str) {
+  if (!str) return true;
+  return !str.includes('..') && !str.includes('//') && /^[a-zA-Z0-9_\-\.\/]+$/.test(str);
 }
 
 const server = http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-  const parsed = url.parse(req.url, true);
-  const parts = parsed.pathname.split('/').filter(Boolean);
+  const clientIp = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
 
-  if (isRateLimited(ip)) {
+  // En-têtes de sécurité HTTP
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (!checkRateLimit(clientIp)) {
     res.writeHead(429, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Too many requests' }));
+    return res.end(JSON.stringify({ error: 'Too Many Requests' }));
   }
 
-  if (parts[0] === 'health') {
+  const parsedUrl = url.parse(req.url, true);
+  const pathname = parsedUrl.pathname;
+
+  if (!isPathSafe(pathname)) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'Invalid path' }));
+  }
+
+  // Healthcheck Railway
+  if (pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ ok: true, connectedCameras: devices.size }));
+    return res.end(JSON.stringify({ status: 'ok', cameras: cameras.size }));
   }
 
-  if (parts[0] === 'dashboard') {
-    if (parsed.query.key !== ADMIN_KEY) {
-      recordEvent('INTRUSION_DASHBOARD', ip, '-', 'Tentative acces tableau de bord sans cle valide');
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Acces refuse : cle administrateur invalide.');
+  // Dashboard d'administration (clé via Header X-Admin-Key ou fallback temporaire)
+  if (pathname === '/dashboard') {
+    const providedKey = req.headers['x-admin-key'] || parsedUrl.query.key || '';
+    if (!safeCompare(providedKey, ADMIN_KEY)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Acces refuse');
     }
-    const camList = Array.from(devices.keys()).map(id => `<li>🟢 <strong>${id}</strong> — Tunnel WebSocket actif</li>`).join('') || '<li>Aucune camera connectee</li>';
-    const rows = securityEvents.map(e => {
-      const color = e.type.includes('ATTAQUE') || e.type.includes('INTRUSION') || e.type.includes('REJET') ? '#ef4444' : '#22c55e';
-      return `<tr><td>${e.time}</td><td style="color:${color};font-weight:bold">${e.type}</td><td>${e.ip}</td><td>${e.deviceId}</td><td>${e.detail}</td></tr>`;
-    }).join('');
+    const list = Array.from(cameras.keys()).map(id => `<li><b>${id}</b> : EN LIGNE</li>`).join('');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Sentinelle SOC</title>
-    <style>body{background:#080a0f;color:#e2e8f0;font-family:system-ui;padding:24px}h1{color:#3b82f6}.box{background:#131722;padding:16px;border-radius:10px;margin-bottom:20px;border:1px solid #1e293b}table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px solid #1e293b;text-align:left;font-size:14px}</style>
-    </head><body><h1>🛡️ Sentinelle — Centre de Supervision & Sécurité</h1>
-    <div class="box"><h3>Caméras en ligne (${devices.size})</h3><ul>${camList}</ul></div>
-    <div class="box"><h3>Journal temps réel des connexions et attaques bloquées (actualisation 5s)</h3>
-    <table><tr><th>Heure</th><th>Événement</th><th>Adresse IP</th><th>Caméra</th><th>Détail</th></tr>${rows}</table></div></body></html>`);
+    return res.end(`<h2>Relais Sentinelle Securise</h2><ul>${list || '<li>Aucune camera connectee</li>'}</ul>`);
   }
 
-  if (parts[0] !== 'cam' || parts.length < 3) {
-    recordEvent('SCAN_SUSPECT', ip, '-', `Route inconnue sondée : ${parsed.pathname}`);
-    res.writeHead(404);
-    return res.end('Not found');
-  }
+  // Routes API vers la caméra : /cam/:deviceId/:action
+  const match = pathname.match(/^\/cam\/([a-zA-Z0-9_\-]+)\/(.+)$/);
+  if (match) {
+    const deviceId = match[1];
+    const action = match[2];
 
-  const deviceId = parts[1];
-  const sig = parsed.query.sig || '';
-  const ts = parsed.query.ts || '';
+    if (!isPathSafe(action) || !isPathSafe(JSON.stringify(parsedUrl.query))) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Unsafe parameters' }));
+    }
 
-  if (sig.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(sig) || !ts) {
-    recordEvent('REJET_HMAC', ip, deviceId, `Requete non signee bloquee avant la camera (${parts[2]})`);
-    res.writeHead(403, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Invalid or missing HMAC signature' }));
-  }
+    // Lecture des signatures dans les en-têtes HTTP (avec repli temporaire sur query pour transition)
+    const sig = req.headers['x-sentinelle-sig'] || parsedUrl.query.sig;
+    const ts = req.headers['x-sentinelle-ts'] || parsedUrl.query.ts;
 
-  const endpoint = '/' + parts.slice(2).join('/');
-  const camWs = devices.get(deviceId);
+    if (!verifyHmac(deviceId, action, ts, sig)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Signature HMAC invalide ou expiree' }));
+    }
 
-  if (!camWs || camWs.readyState !== WebSocket.OPEN) {
-    res.writeHead(502, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ error: 'Camera offline' }));
-  }
+    const camWs = cameras.get(deviceId);
+    if (!camWs || camWs.readyState !== WebSocket.OPEN) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Camera hors ligne' }));
+    }
 
-  if (endpoint !== '/capture') {
-    recordEvent('COMMANDE_API', ip, deviceId, `Requete signee transmise : ${req.method} ${endpoint}`);
-  }
+    const reqId = crypto.randomBytes(8).toString('hex');
+    const timeout = setTimeout(() => {
+      if (pendingRequests.has(reqId)) {
+        pendingRequests.delete(reqId);
+        res.writeHead(504, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Timeout camera' }));
+      }
+    }, 15000);
 
-  let body = '';
-  req.on('data', chunk => { body += chunk; });
-  req.on('end', () => {
-    const reqId = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-    const timer = setTimeout(() => {
-      pending.delete(reqId);
-      if (!res.headersSent) { res.writeHead(504); res.end('Gateway Timeout'); }
-    }, 8000);
+    pendingRequests.set(reqId, { res, timeout });
 
-    pending.set(reqId, { res, timer, ip, deviceId });
     camWs.send(JSON.stringify({
-      type: 'http_req',
       reqId,
-      method: req.method,
-      path: endpoint,
-      query: parsed.query,
-      body
+      action,
+      query: parsedUrl.query,
+      ts,
+      sig
     }));
-  });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not Found' }));
 });
 
 const wss = new WebSocket.Server({ server });
 
 wss.on('connection', (ws, req) => {
-  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-  const parsed = url.parse(req.url, true);
-  const role = parsed.query.role;
-  const deviceId = parsed.query.deviceId;
+  const parsedUrl = url.parse(req.url, true);
+  const { role, deviceId, ts, sig } = parsedUrl.query;
 
-  if (!deviceId || !/^[A-Z0-9_-]{4,32}$/i.test(deviceId)) {
-    recordEvent('WS_REJETE', ip, deviceId, 'Connexion WebSocket sans deviceId valide');
-    return ws.close();
+  if (role !== 'cam' || !deviceId || !isPathSafe(deviceId)) {
+    return ws.close(1008, 'Parametres invalides');
   }
 
-  if (role === 'cam') {
-    devices.set(deviceId, ws);
-    recordEvent('CAM_CONNECTEE', ip, deviceId, 'Tunnel camera ouvert');
+  // Authentification obligatoire de la caméra à l'ouverture du tunnel
+  if (!verifyHmac(deviceId, 'connect', ts, sig)) {
+    return ws.close(1008, 'Authentification cam echouee');
+  }
 
-    ws.on('message', (data, isBinary) => {
-      if (isBinary) return;
-      try {
-        const msg = JSON.parse(data.toString());
-        if (msg.type === 'http_res' && pending.has(msg.reqId)) {
-          const { res, timer, ip: clientIp, deviceId: devId } = pending.get(msg.reqId);
-          clearTimeout(timer);
-          pending.delete(msg.reqId);
-          if (msg.status === 403) {
-            recordEvent('ATTAQUE_HMAC_INVALIDE', clientIp, devId, 'Signature HMAC rejetee par la camera (403)');
-          }
-          res.writeHead(msg.status || 200, { 'Content-Type': msg.contentType || 'application/json' });
-          if (msg.isBase64) res.end(Buffer.from(msg.body, 'base64'));
-          else res.end(msg.body || '');
-        } else if (msg.event === 'motion') {
-          if (msg.jamming) recordEvent('ALERTE_BROUILLAGE', ip, deviceId, 'Brouillage Wi-Fi signale par la camera');
-          const phones = phoneClients.get(deviceId) || new Set();
-          phones.forEach(p => { if (p.readyState === WebSocket.OPEN) p.send(JSON.stringify(msg)); });
+  cameras.set(deviceId, ws);
+  console.log(`[+] Camera authentifiee : ${deviceId}`);
+
+  ws.on('message', (data) => {
+    try {
+      const msg = JSON.parse(data);
+      if (msg.reqId && pendingRequests.has(msg.reqId)) {
+        const { res, timeout } = pendingRequests.get(msg.reqId);
+        clearTimeout(timeout);
+        pendingRequests.delete(msg.reqId);
+
+        const contentType = msg.contentType || 'application/json';
+        res.writeHead(msg.status || 200, { 'Content-Type': contentType });
+
+        if (msg.isBase64) {
+          res.end(Buffer.from(msg.body, 'base64'));
+        } else {
+          res.end(typeof msg.body === 'string' ? msg.body : JSON.stringify(msg.body));
         }
-      } catch {}
-    });
+      }
+    } catch (e) {
+      console.error('Erreur parsing message cam:', e.message);
+    }
+  });
 
-    ws.on('close', () => {
-      if (devices.get(deviceId) === ws) devices.delete(deviceId);
-      recordEvent('CAM_DECONNECTEE', ip, deviceId, 'Tunnel camera ferme');
-    });
-  } else {
-    if (!phoneClients.has(deviceId)) phoneClients.set(deviceId, new Set());
-    phoneClients.get(deviceId).add(ws);
-    recordEvent('MOBILE_CONNECTE', ip, deviceId, 'Application iPhone connectee aux alertes');
-    ws.on('close', () => phoneClients.get(deviceId)?.delete(ws));
-  }
+  ws.on('close', () => {
+    if (cameras.get(deviceId) === ws) {
+      cameras.delete(deviceId);
+      console.log(`[-] Camera deconnectee : ${deviceId}`);
+    }
+  });
 });
 
-server.listen(PORT, () => console.log(`Relais Sentinelle securise actif sur le port ${PORT}`));
+server.listen(PORT, () => {
+  console.log(`Serveur Sentinelle blinde actif sur le port ${PORT}`);
+});
