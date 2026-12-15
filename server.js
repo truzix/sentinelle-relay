@@ -1,13 +1,36 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
-const DEVICE_SECRET = process.env.DEVICE_SECRET || '';
+const REGISTRY_FILE = path.join(__dirname, 'devices.json');
 
-if (!DEVICE_SECRET || DEVICE_SECRET.length < 32) {
-  console.error('[FATAL] DEVICE_SECRET manquant.');
-  process.exit(1);
+// Chargement du registre multi-clients (deviceId -> { secret, active, plan })
+function loadRegistry() {
+  const map = new Map();
+  if (process.env.DEVICES_REGISTRY) {
+    try {
+      const parsed = JSON.parse(process.env.DEVICES_REGISTRY);
+      for (const [id, info] of Object.entries(parsed)) map.set(id, info);
+    } catch (e) { console.error('[ERR] DEVICES_REGISTRY JSON invalide'); }
+  }
+  if (fs.existsSync(REGISTRY_FILE)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf8'));
+      for (const [id, info] of Object.entries(parsed)) map.set(id, info);
+    } catch (e) { console.error('[ERR] devices.json invalide'); }
+  }
+  if (map.size === 0 && process.env.DEVICE_SECRET) {
+    map.set('SENTINELLE_01', { secret: process.env.DEVICE_SECRET, active: true });
+  }
+  return map;
+}
+
+let deviceRegistry = loadRegistry();
+if (fs.existsSync(REGISTRY_FILE)) {
+  fs.watchFile(REGISTRY_FILE, () => { deviceRegistry = loadRegistry(); console.log('[SIEM] Registre clients recharge'); });
 }
 
 const bannedIps = new Map();
@@ -39,11 +62,12 @@ function setSecurityHeaders(res) {
 function broadcastSecurityAlert(deviceId, alertObj) {
   const event = { id: crypto.randomBytes(6).toString('hex'), event: 'security_alert', timestamp: Date.now(), ...alertObj };
   securityEvents.unshift(event);
-  if (securityEvents.length > 100) securityEvents.pop();
-  console.warn(`[IDS ALERTE] ${event.severity} | ${event.attackType} | IP=${event.ip} | ${event.details}`);
-  const targets = deviceId && appSockets.has(deviceId) ? [appSockets.get(deviceId)] : Array.from(appSockets.values());
-  const payload = JSON.stringify(event);
-  for (const set of targets) for (const ws of set) if (ws.readyState === 1) ws.send(payload);
+  if (securityEvents.length > 200) securityEvents.pop();
+  console.warn(`[IDS] ${event.severity} | ${event.attackType} | Dev=${deviceId || '*'} | IP=${event.ip}`);
+  if (deviceId && appSockets.has(deviceId)) {
+    const payload = JSON.stringify(event);
+    for (const ws of appSockets.get(deviceId)) if (ws.readyState === 1) ws.send(payload);
+  }
 }
 
 function registerStrike(ip, deviceId, attackType, details, instantBan = false) {
@@ -65,16 +89,19 @@ function registerStrike(ip, deviceId, attackType, details, instantBan = false) {
   }
 }
 
-function verifyHmac(deviceId, action, sig, ts, nonce = '') {
+function verifyHmacMultiTenant(deviceId, action, sig, ts, nonce = '') {
+  const dev = deviceRegistry.get(deviceId);
+  if (!dev || !dev.active || !dev.secret) return { ok: false, reason: 'DEVICE_INCONNU_OU_REVOQUE' };
   if (!sig || !ts || sig.length !== 64) return { ok: false, reason: 'FORMAT_INVALIDE' };
   const reqWin = parseInt(ts, 10);
   const nowWin = Math.floor(Date.now() / 30000);
   if (Number.isNaN(reqWin) || Math.abs(nowWin - reqWin) > 1) return { ok: false, reason: 'TEMPS_EXPIRE' };
   if (nonce) {
-    if (usedNonces.has(nonce)) return { ok: false, reason: 'REPLAY_NONCE' };
-    usedNonces.set(nonce, Date.now() + 90000);
+    const scopedNonce = `${deviceId}:${nonce}`;
+    if (usedNonces.has(scopedNonce)) return { ok: false, reason: 'REPLAY_NONCE' };
+    usedNonces.set(scopedNonce, Date.now() + 90000);
   }
-  const expected = crypto.createHmac('sha256', DEVICE_SECRET).update(`${deviceId}:${action}:${ts}`).digest('hex');
+  const expected = crypto.createHmac('sha256', dev.secret).update(`${deviceId}:${action}:${ts}`).digest('hex');
   try {
     return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig.toLowerCase())) ? { ok: true } : { ok: false, reason: 'HMAC_FAUX' };
   } catch { return { ok: false, reason: 'CRYPTO_ERR' }; }
@@ -111,13 +138,8 @@ const server = http.createServer((req, res) => {
   const sig = String(req.headers['x-sentinelle-sig'] || urlObj.searchParams.get('sig') || '');
   const ts = String(req.headers['x-sentinelle-ts'] || urlObj.searchParams.get('ts') || '');
   const nonce = String(req.headers['x-sentinelle-nonce'] || urlObj.searchParams.get('nonce') || '');
-  const auth = verifyHmac(deviceId, action, sig, ts, nonce);
+  const auth = verifyHmacMultiTenant(deviceId, action, sig, ts, nonce);
   if (!auth.ok) { registerStrike(ip, deviceId, auth.reason, `Rejet sur /${action}`); res.writeHead(403); return res.end('{"error":"Forbidden"}'); }
-
-  if (action === 'security/alerts') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ bannedCount: bannedIps.size, events: securityEvents.slice(0, 30) }));
-  }
 
   const camWs = camSockets.get(deviceId);
   if (!camWs || camWs.readyState !== 1) { res.writeHead(503); return res.end('{"error":"Offline"}'); }
@@ -145,7 +167,7 @@ wss.on('connection', (ws, req) => {
   const sig = String(req.headers['x-sentinelle-sig'] || urlObj.searchParams.get('sig') || '');
   const ts = String(req.headers['x-sentinelle-ts'] || urlObj.searchParams.get('ts') || '');
 
-  const auth = verifyHmac(deviceId, role === 'cam' ? 'connect' : 'ws', sig, ts);
+  const auth = verifyHmacMultiTenant(deviceId, role === 'cam' ? 'connect' : 'ws', sig, ts);
   if (!auth.ok) { registerStrike(ip, deviceId, `WS_${auth.reason}`, `WS rejete (${role})`); return ws.close(1008); }
 
   ws.isAlive = true;
@@ -181,4 +203,4 @@ wss.on('connection', (ws, req) => {
 });
 
 setInterval(() => { wss.clients.forEach((ws) => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; ws.ping(); }); }, 25000);
-server.listen(PORT, () => console.log(`[SIEM] Bouclier actif sur ${PORT}`));
+server.listen(PORT, () => console.log(`[SIEM MULTI-CLIENT] Actif (${deviceRegistry.size} cameras enregistrees) sur ${PORT}`));
