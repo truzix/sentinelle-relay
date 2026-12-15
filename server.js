@@ -129,7 +129,21 @@ const server = http.createServer((req, res) => {
     registerStrike(ip, null, 'CANARY_TRAP', `Scan pirate sur ${pathname}`, true);
     res.writeHead(403); return res.end('{"error":"Forbidden"}');
   }
-  if (pathname === '/health') { res.writeHead(200); return res.end('{"status":"ok"}'); }
+  if (pathname === "/admin/siem") {
+    const adminKey = process.env.ADMIN_SIEM_KEY || "";
+    const provided = String(req.headers["x-admin-key"] || urlObj.searchParams.get("key") || "");
+    if (!adminKey || adminKey.length < 24 || provided !== adminKey) { res.writeHead(403); return res.end("Forbidden"); }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ totalBanned: bannedIps.size, recentAttacks: securityEvents }, null, 2));
+  }
+  if (pathname === "/admin/siem") {
+    const adminKey = process.env.ADMIN_SIEM_KEY || "";
+    const provided = String(req.headers["x-admin-key"] || urlObj.searchParams.get("key") || "");
+    if (!adminKey || adminKey.length < 24 || provided !== adminKey) { res.writeHead(403); return res.end("Forbidden"); }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ totalBanned: bannedIps.size, recentAttacks: securityEvents }, null, 2));
+  }
+  if (pathname === "/health") { res.writeHead(200); return res.end('{"status":"ok"}'); }
 
   const match = pathname.match(/^\/cam\/([A-Za-z0-9_-]{3,32})\/([a-z0-9/_-]+)$/);
   if (!match) { res.writeHead(404); return res.end('{"error":"Not Found"}'); }
