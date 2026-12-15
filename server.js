@@ -61,9 +61,23 @@ function setSecurityHeaders(res) {
 
 const https = require("https");
 const pushTokens = new Map();
+const adminPushTokens = new Set();
+
+function sendAdminSiEmPush(title, body) {
+  if (!adminPushTokens.size) return;
+  const messages = Array.from(adminPushTokens).map((to) => ({ to, sound: "default", title, body, priority: "high" }));
+  const data = JSON.stringify(messages);
+  const req = https.request("https://exp.host", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Accept": "application/json", "Content-Length": Buffer.byteLength(data) }
+  });
+  req.on("error", () => {});
+  req.write(data);
+  req.end();
+}
 
 function sendPushNotification(deviceId, title, body) {
-  const tokens = deviceId && pushTokens.has(deviceId) ? Array.from(pushTokens.get(deviceId)) : Array.from(pushTokens.values()).flatMap((set) => Array.from(set));
+  const tokens = deviceId && pushTokens.has(deviceId) ? Array.from(pushTokens.get(deviceId)) : [];
   if (!tokens.length) return;
   const messages = tokens.map((to) => ({ to, sound: "default", title, body, priority: "high" }));
   const data = JSON.stringify(messages);
@@ -81,7 +95,7 @@ function broadcastSecurityAlert(deviceId, alertObj) {
   securityEvents.unshift(event);
   if (securityEvents.length > 200) securityEvents.pop();
   console.warn(`[IDS] ${event.severity} | ${event.attackType} | Dev=${deviceId || '*'} | IP=${event.ip}`);
-  if (event.severity === "CRITICAL") sendPushNotification(deviceId, "🚨 Sentinelle • Alerte Sécurité", `${event.attackType} bloqué (IP: ${event.ip})`);
+  if (event.severity === "CRITICAL") sendAdminSiEmPush("🚨 SIEM Admin • Attaque Bloquée", `${event.attackType} | IP: ${event.ip} (${deviceId || "global"})`);
   if (deviceId && appSockets.has(deviceId)) {
     const payload = JSON.stringify(event);
     for (const ws of appSockets.get(deviceId)) if (ws.readyState === 1) ws.send(payload);
@@ -146,6 +160,16 @@ const server = http.createServer((req, res) => {
   if (CANARY_PATHS.some((t) => pathname.toLowerCase().startsWith(t))) {
     registerStrike(ip, null, 'CANARY_TRAP', `Scan pirate sur ${pathname}`, true);
     res.writeHead(403); return res.end('{"error":"Forbidden"}');
+  }
+  if (pathname === "/admin/push/register") {
+    const adminKey = process.env.ADMIN_SIEM_KEY || "";
+    const provided = String(req.headers["x-admin-key"] || "");
+    const token = String(urlObj.searchParams.get("token") || "");
+    if (!adminKey || adminKey.length < 24 || provided !== adminKey) { res.writeHead(403); return res.end("Forbidden"); }
+    if (!token.startsWith("ExponentPushToken[")) { res.writeHead(400); return res.end("Invalid token"); }
+    adminPushTokens.add(token);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end("{"ok":true}");
   }
   if (pathname === "/admin/siem") {
     const adminKey = process.env.ADMIN_SIEM_KEY || "";
