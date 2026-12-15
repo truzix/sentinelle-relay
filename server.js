@@ -59,11 +59,29 @@ function setSecurityHeaders(res) {
   res.removeHeader('X-Powered-By');
 }
 
+const https = require("https");
+const pushTokens = new Map();
+
+function sendPushNotification(deviceId, title, body) {
+  const tokens = deviceId && pushTokens.has(deviceId) ? Array.from(pushTokens.get(deviceId)) : Array.from(pushTokens.values()).flatMap((set) => Array.from(set));
+  if (!tokens.length) return;
+  const messages = tokens.map((to) => ({ to, sound: "default", title, body, priority: "high" }));
+  const data = JSON.stringify(messages);
+  const req = https.request("https://exp.host", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Accept": "application/json", "Content-Length": Buffer.byteLength(data) }
+  });
+  req.on("error", () => {});
+  req.write(data);
+  req.end();
+}
+
 function broadcastSecurityAlert(deviceId, alertObj) {
   const event = { id: crypto.randomBytes(6).toString('hex'), event: 'security_alert', timestamp: Date.now(), ...alertObj };
   securityEvents.unshift(event);
   if (securityEvents.length > 200) securityEvents.pop();
   console.warn(`[IDS] ${event.severity} | ${event.attackType} | Dev=${deviceId || '*'} | IP=${event.ip}`);
+  if (event.severity === "CRITICAL") sendPushNotification(deviceId, "🚨 Sentinelle • Alerte Sécurité", `${event.attackType} bloqué (IP: ${event.ip})`);
   if (deviceId && appSockets.has(deviceId)) {
     const payload = JSON.stringify(event);
     for (const ws of appSockets.get(deviceId)) if (ws.readyState === 1) ws.send(payload);
@@ -155,6 +173,15 @@ const server = http.createServer((req, res) => {
   const auth = verifyHmacMultiTenant(deviceId, action, sig, ts, nonce);
   if (!auth.ok) { registerStrike(ip, deviceId, auth.reason, `Rejet sur /${action}`); res.writeHead(403); return res.end('{"error":"Forbidden"}'); }
 
+  if (action === "push/register") {
+    const token = String(urlObj.searchParams.get("token") || "");
+    if (!token.startsWith("ExponentPushToken[")) { res.writeHead(400); return res.end("{"error":"Token invalide"}"); }
+    if (!pushTokens.has(deviceId)) pushTokens.set(deviceId, new Set());
+    pushTokens.get(deviceId).add(token);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end("{"ok":true}");
+  }
+
   const camWs = camSockets.get(deviceId);
   if (!camWs || camWs.readyState !== 1) { res.writeHead(503); return res.end('{"error":"Offline"}'); }
 
@@ -202,6 +229,7 @@ wss.on('connection', (ws, req) => {
           }
           return;
         }
+        if (msg.event === "motion") sendPushNotification(deviceId, msg.jamming ? "🚨 Alerte Brouillage Wi-Fi" : "🛡️ Mouvement détecté", `Caméra ${deviceId} • Ouvrez Sentinelle`);
         if (msg.event && appSockets.has(deviceId)) {
           const p = JSON.stringify(msg);
           for (const c of appSockets.get(deviceId)) if (c.readyState === 1) c.send(p);
